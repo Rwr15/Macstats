@@ -18,6 +18,8 @@ use objc2_foundation::{
     NSString,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -80,6 +82,7 @@ struct PopoverState {
     tab_modules: RefCell<Vec<ModuleId>>,
     header_built: Cell<bool>,
     segmented: RefCell<Option<Retained<NSSegmentedControl>>>,
+    last_render_key: Cell<Option<u64>>,
     last_snapshot: RefCell<Option<SystemSnapshot>>,
     last_config: RefCell<Option<Config>>,
     callbacks: PopoverCallbacks,
@@ -222,6 +225,7 @@ define_class!(
     unsafe impl NSPopoverDelegate for PopoverDelegate {
         #[unsafe(method(popoverDidClose:))]
         fn popover_did_close(&self, _notification: &NSNotification) {
+            self.ivars().state.last_render_key.set(None);
             if self.ivars().state.active_tab.take().is_some() {
                 (self.ivars().state.callbacks.on_tab_change)(None);
             }
@@ -272,15 +276,28 @@ define_class!(
                 .get(idx as usize)
                 .copied();
             if let Some(tab) = next_tab {
-                if self.ivars().state.active_tab.get() != Some(tab) {
-                    self.ivars().state.active_tab.set(Some(tab));
-                    (self.ivars().state.callbacks.on_tab_change)(Some(tab));
+                if self.ivars().state.active_tab.get() == Some(tab) {
+                    return;
                 }
+                self.ivars().state.active_tab.set(Some(tab));
+                (self.ivars().state.callbacks.on_tab_change)(Some(tab));
                 if let (Some(snapshot), Some(config)) = (
                     self.ivars().state.last_snapshot.borrow().clone(),
                     self.ivars().state.last_config.borrow().clone(),
                 ) {
                     if let Some(popover) = self.ivars().popover.load() {
+                        let tabs = enabled_modules(&config);
+                        let dark_mode = is_dark_appearance(&self.ivars().effect_view);
+                        let scale = backing_scale_factor(&self.ivars().effect_view);
+                        let key = compute_popover_render_key(
+                            Some(tab),
+                            &tabs,
+                            &snapshot,
+                            &config,
+                            dark_mode,
+                            scale,
+                        );
+                        self.ivars().state.last_render_key.set(Some(key));
                         rebuild_popover_ui(
                             self.ivars().mtm,
                             &popover,
@@ -292,6 +309,9 @@ define_class!(
                             &self.ivars().state,
                             &snapshot,
                             &config,
+                            &tabs,
+                            dark_mode,
+                            scale,
                         );
                     }
                 }
@@ -301,6 +321,7 @@ define_class!(
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
             if let Some(popover) = self.ivars().popover.load() {
+                self.ivars().state.last_render_key.set(None);
                 if self.ivars().state.active_tab.take().is_some() {
                     (self.ivars().state.callbacks.on_tab_change)(None);
                 }
@@ -390,6 +411,7 @@ impl PopoverController {
             tab_modules: RefCell::new(Vec::new()),
             header_built: Cell::new(false),
             segmented: RefCell::new(None),
+            last_render_key: Cell::new(None),
             last_snapshot: RefCell::new(None),
             last_config: RefCell::new(None),
             callbacks,
@@ -434,6 +456,7 @@ impl PopoverController {
     ) {
         let resolved = resolve_popover_tab(requested, config);
         if self.is_shown() && resolved == self.state.active_tab.get() {
+            self.state.last_render_key.set(None);
             if self.state.active_tab.take().is_some() {
                 (self.state.callbacks.on_tab_change)(None);
             }
@@ -442,6 +465,7 @@ impl PopoverController {
         }
 
         let prev_tab = self.state.active_tab.get();
+        let tabs = enabled_modules(config);
         self.state.active_tab.set(resolved);
         *self.state.last_snapshot.borrow_mut() = Some(snapshot.clone());
         *self.state.last_config.borrow_mut() = Some(config.clone());
@@ -450,6 +474,12 @@ impl PopoverController {
             (self.state.callbacks.on_tab_change)(resolved);
         }
 
+        let dark_mode = is_dark_appearance(&self.effect_view);
+        let scale = backing_scale_factor(&self.effect_view);
+        let render_key =
+            compute_popover_render_key(resolved, &tabs, snapshot, config, dark_mode, scale);
+        self.state.last_render_key.set(Some(render_key));
+
         rebuild_popover_ui(
             self.mtm,
             &self.popover,
@@ -461,26 +491,40 @@ impl PopoverController {
             &self.state,
             snapshot,
             config,
+            &tabs,
+            dark_mode,
+            scale,
         );
         self.popover
             .showRelativeToRect_ofView_preferredEdge(rect, view, NSRectEdge::MinY);
     }
 
-    /// Refreshes the visible popover contents from the latest snapshot and configuration.
+    /// Refreshes the visible popover contents only when the active tab's render key changes.
     pub fn update(&mut self, snapshot: &SystemSnapshot, config: &Config) {
         if !self.is_shown() {
             return;
         }
 
+        let tabs = enabled_modules(config);
         let prev_tab = self.state.active_tab.get();
         let next_tab = resolve_popover_tab(prev_tab, config);
         self.state.active_tab.set(next_tab);
-        *self.state.last_snapshot.borrow_mut() = Some(snapshot.clone());
-        *self.state.last_config.borrow_mut() = Some(config.clone());
 
         if prev_tab != next_tab {
             (self.state.callbacks.on_tab_change)(next_tab);
         }
+
+        let dark_mode = is_dark_appearance(&self.effect_view);
+        let scale = backing_scale_factor(&self.effect_view);
+        let render_key =
+            compute_popover_render_key(next_tab, &tabs, snapshot, config, dark_mode, scale);
+        if self.state.last_render_key.get() == Some(render_key) {
+            return;
+        }
+
+        *self.state.last_snapshot.borrow_mut() = Some(snapshot.clone());
+        *self.state.last_config.borrow_mut() = Some(config.clone());
+        self.state.last_render_key.set(Some(render_key));
 
         rebuild_popover_ui(
             self.mtm,
@@ -493,6 +537,9 @@ impl PopoverController {
             &self.state,
             snapshot,
             config,
+            &tabs,
+            dark_mode,
+            scale,
         );
     }
 
@@ -519,15 +566,17 @@ fn rebuild_popover_ui(
     state: &PopoverState,
     snapshot: &SystemSnapshot,
     config: &Config,
+    tabs: &[ModuleId],
+    dark_mode: bool,
+    scale: f64,
 ) {
-    let tabs = enabled_modules(config);
     let active_tab = resolve_popover_tab(state.active_tab.get(), config);
     state.active_tab.set(active_tab);
 
-    let tabs_changed = !state.header_built.get() || *state.tab_modules.borrow() != tabs;
+    let tabs_changed = !state.header_built.get() || state.tab_modules.borrow().as_slice() != tabs;
     if tabs_changed {
         clear_subviews(header_view);
-        *state.tab_modules.borrow_mut() = tabs.clone();
+        *state.tab_modules.borrow_mut() = tabs.to_vec();
         *state.segmented.borrow_mut() = None;
         state.header_built.set(true);
 
@@ -614,8 +663,6 @@ fn rebuild_popover_ui(
 
     // Body: error banner + hero metric card + detail card + optional Top 5 processes card.
     clear_subviews(body_view);
-    let dark_mode = is_dark_appearance(effect_view);
-    let scale = backing_scale_factor(effect_view);
     let mut y = 0.0;
 
     if let Some(err) = snapshot.config_error.as_deref() {
@@ -633,11 +680,13 @@ fn rebuild_popover_ui(
         };
         let msg = make_label(
             mtm,
-            &format!("Config: {err}"),
+            &format_config_error_banner(err),
             system_font(11.0, unsafe { NSFontWeightMedium }),
             &msg_color,
             NSTextAlignment::Left,
         );
+        msg.setUsesSingleLineMode(true);
+        msg.setMaximumNumberOfLines(1);
         msg.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         msg.setFrame(NSRect::new(
             NSPoint::new(10.0, 9.0),
@@ -1483,6 +1532,85 @@ fn inset_rect(rect: NSRect, inset: f64) -> NSRect {
     )
 }
 
+/// Collapses multi-line config errors (such as TOML parse diagnostics) onto one banner line.
+fn format_config_error_banner(err: &str) -> String {
+    let collapsed = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Config: {collapsed}")
+}
+
+fn compute_popover_render_key(
+    active_tab: Option<ModuleId>,
+    tabs: &[ModuleId],
+    snapshot: &SystemSnapshot,
+    config: &Config,
+    dark_mode: bool,
+    scale: f64,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    active_tab.hash(&mut hasher);
+    tabs.hash(&mut hasher);
+    dark_mode.hash(&mut hasher);
+    scale.to_bits().hash(&mut hasher);
+    snapshot
+        .config_error
+        .as_deref()
+        .map(format_config_error_banner)
+        .hash(&mut hasher);
+
+    if let Some(module) = active_tab {
+        let default_cfg = ModuleConfig::default_for(module);
+        let cfg = config.modules.get(&module).unwrap_or(&default_cfg);
+        let hero = build_hero_data(module, snapshot, cfg);
+        hero.value.hash(&mut hasher);
+        hero.right_top.hash(&mut hasher);
+        hero.right_bottom.hash(&mut hasher);
+        hero.chart_caption.hash(&mut hasher);
+        format_time_span_label(hero.span).hash(&mut hasher);
+        hash_series(&hero.primary_series, &mut hasher);
+        if let Some(sec) = hero.secondary_series.as_deref() {
+            true.hash(&mut hasher);
+            hash_series(sec, &mut hasher);
+        } else {
+            false.hash(&mut hasher);
+        }
+        build_detail_pairs(module, snapshot, cfg).hash(&mut hasher);
+        match module {
+            ModuleId::Cpu => {
+                for p in snapshot.top_cpu_procs.iter().take(5) {
+                    p.pid.hash(&mut hasher);
+                    p.name.hash(&mut hasher);
+                    quantize_f32(p.cpu_percent).hash(&mut hasher);
+                }
+            }
+            ModuleId::Ram => {
+                for p in snapshot.top_ram_procs.iter().take(5) {
+                    p.pid.hash(&mut hasher);
+                    p.name.hash(&mut hasher);
+                    (p.memory_bytes / (1024 * 1024)).hash(&mut hasher);
+                }
+            }
+            ModuleId::Gpu | ModuleId::Disk | ModuleId::Battery => {}
+        }
+    }
+
+    hasher.finish()
+}
+
+fn hash_series(samples: &[f32], hasher: &mut DefaultHasher) {
+    samples.len().hash(hasher);
+    for &v in samples {
+        quantize_f32(v).hash(hasher);
+    }
+}
+
+fn quantize_f32(value: f32) -> i32 {
+    if value.is_finite() {
+        (value * 10.0).round() as i32
+    } else {
+        i32::MIN
+    }
+}
+
 fn srgb(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(
         r.clamp(0.0, 1.0),
@@ -1531,5 +1659,73 @@ mod tests {
         }
         assert_eq!(resolve_popover_tab(Some(ModuleId::Cpu), &config), None);
         assert_eq!(resolve_popover_tab(None, &config), None);
+    }
+
+    #[test]
+    fn format_config_error_banner_collapses_multiline_toml_errors() {
+        let raw = "config TOML parse error: TOML parse error at line 3, column 1\n  |\n3 | foo = [\n  |       ^\ninvalid array\n";
+        assert_eq!(
+            format_config_error_banner(raw),
+            "Config: config TOML parse error: TOML parse error at line 3, column 1 | 3 | foo = [ | ^ invalid array"
+        );
+    }
+
+    #[test]
+    fn popover_render_key_skips_unchanged_and_tracks_active_tab_changes() {
+        use crate::model::CpuSample;
+        use std::time::Instant;
+
+        let config = Config::default();
+        let tabs = enabled_modules(&config);
+        let mut snap = SystemSnapshot {
+            cpu: Some(CpuSample {
+                total_pct: 25.0,
+                user_pct: 15.0,
+                sys_pct: 10.0,
+                idle_pct: 75.0,
+                p_core_pct: None,
+                e_core_pct: None,
+                p_core_mhz: None,
+                e_core_mhz: None,
+                temp_celsius: Some(50.0),
+                power_watts: Some(4.2),
+            }),
+            ..SystemSnapshot::default()
+        };
+        let now = Instant::now();
+        snap.cpu_history.push(now, 25.0);
+
+        let base = compute_popover_render_key(Some(ModuleId::Cpu), &tabs, &snap, &config, true, 2.0);
+        // Identical inputs yield identical key (skip rebuild).
+        assert_eq!(
+            base,
+            compute_popover_render_key(Some(ModuleId::Cpu), &tabs, &snap, &config, true, 2.0)
+        );
+        // Sub-display floating-point jitter stays unchanged.
+        snap.cpu.as_mut().unwrap().total_pct = 25.01;
+        assert_eq!(
+            base,
+            compute_popover_render_key(Some(ModuleId::Cpu), &tabs, &snap, &config, true, 2.0)
+        );
+        // Inactive module changes do not invalidate the active CPU tab.
+        snap.battery_history.push(now, 80.0);
+        assert_eq!(
+            base,
+            compute_popover_render_key(Some(ModuleId::Cpu), &tabs, &snap, &config, true, 2.0)
+        );
+        // Visible CPU readout change, appearance change, and config error all invalidate.
+        snap.cpu.as_mut().unwrap().total_pct = 31.5;
+        let cpu_changed =
+            compute_popover_render_key(Some(ModuleId::Cpu), &tabs, &snap, &config, true, 2.0);
+        assert_ne!(base, cpu_changed);
+        assert_ne!(
+            cpu_changed,
+            compute_popover_render_key(Some(ModuleId::Cpu), &tabs, &snap, &config, false, 2.0)
+        );
+        snap.config_error = Some("line 1\nline 2".to_string());
+        assert_ne!(
+            cpu_changed,
+            compute_popover_render_key(Some(ModuleId::Cpu), &tabs, &snap, &config, true, 2.0)
+        );
     }
 }
