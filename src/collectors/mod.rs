@@ -10,7 +10,7 @@ pub mod sysctl;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-pub use battery::{parse_battery_dict, BatteryCollector};
+pub use battery::{parse_battery_dict, parse_system_profiler_max_capacity, BatteryCollector};
 pub use cpu::{compute_cpu_delta, CpuCollector, CpuPercentBreakdown, CpuTicks};
 pub use disk::{compute_throughput_mb_s, DiskCollector};
 pub use gpu::{parse_agx_stats, GpuCollector};
@@ -18,7 +18,7 @@ pub use iokit::{
     read_agx_performance_stats, read_apple_smart_battery, read_disk_io_totals, IoReportReading,
     IoReportSession, RawBatteryDict, ThermalReader, ThermalReading,
 };
-pub use processes::{compute_proc_cpu_percent, ProcessCollector};
+pub use processes::{compute_proc_cpu_percent, kill_user_process, KillSignal, ProcessCollector};
 pub use ram::RamCollector;
 pub use sysctl::SysctlInfo;
 

@@ -4,8 +4,9 @@ pub mod render;
 pub mod settings;
 pub mod status_bar;
 
+use crate::collectors::{kill_user_process, KillSignal};
 use crate::config::Config;
-use crate::model::SystemSnapshot;
+use crate::model::{ModuleId, ProcessEntry, SystemSnapshot};
 use crate::runtime::{
     default_launch_agents_dir, sync_launch_agent_plist, RuntimeEvent, RuntimeHandle,
 };
@@ -14,7 +15,10 @@ use crate::ui::settings::{SettingsCallbacks, SettingsWindowController};
 use crate::ui::status_bar::{StatusBarAction, StatusBarController};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSWorkspace};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
+    NSWorkspace,
+};
 use objc2_foundation::{NSObject, NSString, NSURL};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -192,6 +196,12 @@ impl AppController {
                 },
                 on_open_settings: Rc::clone(&open_settings),
                 on_quit: Rc::clone(&quit),
+                on_kill_process: {
+                    let handles = Rc::clone(&handles);
+                    Rc::new(move |entry: ProcessEntry| {
+                        confirm_and_kill_process(mtm, &handles, entry);
+                    })
+                },
             },
         );
         *handles.popover.borrow_mut() = Some(popover_controller);
@@ -259,6 +269,53 @@ impl AppController {
             .alloc::<Self>()
             .set_ivars(AppControllerIvars { _handles: handles });
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn confirm_and_kill_process(mtm: MainThreadMarker, handles: &AppHandles, entry: ProcessEntry) {
+    let mem_str = {
+        let b = entry.memory_bytes as f64;
+        if b >= 1024.0 * 1024.0 * 1024.0 {
+            format!("{:.1} GB", b / (1024.0 * 1024.0 * 1024.0))
+        } else {
+            format!("{:.0} MB", b / (1024.0 * 1024.0))
+        }
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str("Akhiri Proses?"));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "{} (PID {}) menggunakan {} RAM.",
+        entry.name, entry.pid, mem_str
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("Akhiri"));
+    alert.addButtonWithTitle(&NSString::from_str("Paksa Tutup"));
+    alert.addButtonWithTitle(&NSString::from_str("Batal"));
+
+    NSApplication::sharedApplication(mtm).activate();
+    let response = alert.runModal();
+    let signal = if response == NSAlertFirstButtonReturn {
+        KillSignal::Terminate
+    } else if response == NSAlertSecondButtonReturn {
+        KillSignal::ForceKill
+    } else {
+        return;
+    };
+
+    match kill_user_process(entry.pid, signal) {
+        Ok(()) => {
+            if let Some(runtime) = handles.runtime.borrow().as_ref() {
+                runtime.set_popover_tab(Some(ModuleId::Ram));
+            }
+        }
+        Err(msg) => {
+            let err_alert = NSAlert::new(mtm);
+            err_alert.setAlertStyle(NSAlertStyle::Informational);
+            err_alert.setMessageText(&NSString::from_str("Tidak Dapat Mengakhiri Proses"));
+            err_alert.setInformativeText(&NSString::from_str(&msg));
+            err_alert.addButtonWithTitle(&NSString::from_str("OK"));
+            err_alert.runModal();
+        }
     }
 }
 

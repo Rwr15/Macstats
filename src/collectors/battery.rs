@@ -1,7 +1,11 @@
+use std::process::Command;
+use std::time::{Duration, Instant};
+
 use crate::collectors::{read_apple_smart_battery, CollectorError, MetricCollector, RawBatteryDict};
 use crate::model::{BatterySample, BatteryState};
 
 const TIME_REMAINING_SENTINEL: i64 = 65_535;
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(600);
 
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
@@ -110,8 +114,38 @@ pub fn parse_battery_dict(raw: &RawBatteryDict) -> BatterySample {
     }
 }
 
+/// Extracts Apple's calibrated battery maximum capacity `%` from `system_profiler SPPowerDataType -json`.
+pub fn parse_system_profiler_max_capacity(output: &str) -> Option<f32> {
+    let key = "\"sppower_battery_health_maximum_capacity\"";
+    let rest = output.split_once(key)?.1;
+    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
+    let quoted = after_colon.strip_prefix('"')?;
+    let end = quoted.find('"')?;
+    let value = quoted[..end].trim().strip_suffix('%')?.trim();
+    let pct: f32 = value.parse().ok()?;
+    (pct.is_finite() && (0.0..=100.0).contains(&pct)).then_some(pct)
+}
+
+fn read_system_profiler_max_capacity() -> Option<f32> {
+    let out = Command::new("/usr/sbin/system_profiler")
+        .args(["SPPowerDataType", "-json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    parse_system_profiler_max_capacity(&text)
+}
+
 /// Polls battery status from `AppleSmartBattery` (with `IOPowerSources` time-remaining fallback).
-pub struct BatteryCollector;
+///
+/// Overrides `health_pct` with macOS's calibrated `system_profiler` value (cached 10 min)
+/// so Battery Health matches System Settings on Apple Silicon.
+pub struct BatteryCollector {
+    cached_macos_health: Option<f32>,
+    last_health_check: Option<Instant>,
+}
 
 impl Default for BatteryCollector {
     fn default() -> Self {
@@ -121,7 +155,22 @@ impl Default for BatteryCollector {
 
 impl BatteryCollector {
     pub fn new() -> Self {
-        Self
+        Self {
+            cached_macos_health: None,
+            last_health_check: None,
+        }
+    }
+
+    fn macos_health_pct(&mut self) -> Option<f32> {
+        let now = Instant::now();
+        let stale = self
+            .last_health_check
+            .is_none_or(|t| now.saturating_duration_since(t) >= HEALTH_CACHE_TTL);
+        if stale {
+            self.cached_macos_health = read_system_profiler_max_capacity();
+            self.last_health_check = Some(now);
+        }
+        self.cached_macos_health
     }
 }
 
@@ -132,6 +181,9 @@ impl MetricCollector for BatteryCollector {
         let raw = read_apple_smart_battery()
             .ok_or(CollectorError::Unavailable("AppleSmartBattery"))?;
         let mut sample = parse_battery_dict(&raw);
+        if let Some(health) = self.macos_health_pct() {
+            sample.health_pct = Some(health);
+        }
         if sample.time_remaining_mins.is_none() && sample.state != BatteryState::AcPower {
             sample.time_remaining_mins = iops_time_remaining_mins();
         }
@@ -212,6 +264,29 @@ mod tests {
         let ac = parse_battery_dict(&ac_full);
         assert_eq!(ac.state, BatteryState::AcPower);
         assert_eq!(ac.time_remaining_mins, None);
+    }
+
+    #[test]
+    fn parse_system_profiler_max_capacity_extracts_apple_health_pct() {
+        let json_100 = r#"{"SPPowerDataType":[{"sppower_battery_health_info":{"sppower_battery_health_maximum_capacity":"100%"}}]}"#;
+        assert_eq!(parse_system_profiler_max_capacity(json_100), Some(100.0));
+
+        let json_87 = r#"{ "sppower_battery_health_maximum_capacity" : "87%" }"#;
+        assert_eq!(parse_system_profiler_max_capacity(json_87), Some(87.0));
+
+        assert_eq!(parse_system_profiler_max_capacity("{}"), None);
+        assert_eq!(
+            parse_system_profiler_max_capacity(
+                r#"{"sppower_battery_health_maximum_capacity": "N/A"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_system_profiler_max_capacity(
+                r#"{"sppower_battery_health_maximum_capacity": "105%"}"#
+            ),
+            None
+        );
     }
 
     #[test]

@@ -208,7 +208,7 @@ impl StatusBarController {
         }
         self.last_render_state = Some(state);
 
-        let width = layout.total_width.max(1.0);
+        let width = layout.total_width.ceil().max(1.0);
 
         if (self.status_item.length() - width).abs() > 0.5 {
             self.status_item.setLength(width);

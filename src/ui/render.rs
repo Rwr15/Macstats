@@ -1,6 +1,8 @@
 use crate::config::WidgetStyle;
 use crate::model::AlertLevel;
-use crate::ui::layout::{MenuBarLayout, MenuBarSegment};
+use crate::ui::layout::{
+    MenuBarLayout, MenuBarSegment, MINI_BAR_WIDTH, SEGMENT_PAD_X, SPARKLINE_WIDTH, WIDGET_GAP,
+};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, ClassType};
@@ -16,11 +18,7 @@ use std::ptr;
 use std::time::Duration;
 
 const MENU_BAR_HEIGHT: f64 = 22.0;
-const SEGMENT_PAD_X: f64 = 6.0;
-const WIDGET_GAP: f64 = 4.0;
-const MINI_BAR_WIDTH: f64 = 18.0;
 const MINI_BAR_HEIGHT: f64 = 4.0;
-const SPARKLINE_WIDTH: f64 = 24.0;
 const SPARKLINE_HEIGHT: f64 = 12.0;
 const MENU_BAR_FONT_SIZE: f64 = 11.0;
 
@@ -210,7 +208,8 @@ fn draw_menu_bar_segment(
         WidgetStyle::MiniBar | WidgetStyle::Sparkline | WidgetStyle::Combined => {
             segment.x + SEGMENT_PAD_X
         }
-    };
+    }
+    .max(segment.x + 1.0);
     let text_y = snap_half((MENU_BAR_HEIGHT - text_size.height) * 0.5);
     unsafe {
         text.drawAtPoint_withAttributes(NSPoint::new(text_x, text_y), Some(&attrs));

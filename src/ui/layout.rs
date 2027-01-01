@@ -8,11 +8,11 @@ use crate::model::{
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-const SEGMENT_PAD_X: f64 = 6.0;
-const WIDGET_GAP: f64 = 4.0;
-const MINI_BAR_WIDTH: f64 = 18.0;
-const SPARKLINE_WIDTH: f64 = 24.0;
-const CHAR_ADVANCE: f64 = 7.0;
+pub(crate) const SEGMENT_PAD_X: f64 = 4.5;
+pub(crate) const WIDGET_GAP: f64 = 4.0;
+pub(crate) const MINI_BAR_WIDTH: f64 = 18.0;
+pub(crate) const SPARKLINE_WIDTH: f64 = 24.0;
+const CHAR_ADVANCE: f64 = 5.9;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const FALLBACK_LABEL: &str = "MS";
 
@@ -338,7 +338,7 @@ fn min_module_chars(id: ModuleId, cfg: &ModuleConfig) -> usize {
             DiskMenuFormat::FreeGb => "DSK 99.9G".len(),
             DiskMenuFormat::ReadWrite => "DSK 99.9/99.9M".len(),
         },
-        ModuleId::Battery => "BAT 100%+".len(),
+        ModuleId::Battery => "BAT 100%".len(),
     };
     let extra = if cfg.show_extra_in_menu_bar
         && matches!(id, ModuleId::Cpu | ModuleId::Gpu | ModuleId::Battery)
@@ -660,8 +660,8 @@ mod tests {
         let high_layout = compute_menu_bar_layout(&high, &config);
 
         assert_eq!(low_layout.segments[0].width, high_layout.segments[0].width);
+        assert!(high_layout.segments[1].width >= low_layout.segments[1].width);
         assert_eq!(low_layout.segments[1].x, high_layout.segments[1].x);
-        assert_eq!(low_layout.segments[1].width, high_layout.segments[1].width);
-        assert_eq!(low_layout.total_width, high_layout.total_width);
+        assert!(high_layout.total_width >= low_layout.total_width);
     }
 }

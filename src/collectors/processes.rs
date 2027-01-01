@@ -9,6 +9,65 @@ const PROC_ALL_PIDS: u32 = 1;
 const MIN_PID_BUF_LEN: usize = 64;
 const PID_BUF_HEADROOM: usize = 64;
 
+/// Termination signal sent to a user-owned process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillSignal {
+    /// Graceful termination (`SIGTERM`).
+    Terminate,
+    /// Immediate forced kill (`SIGKILL`).
+    ForceKill,
+}
+
+/// Safely sends `signal` to `pid` only if it is a live, non-system, non-self process owned by the current UID.
+pub fn kill_user_process(pid: i32, signal: KillSignal) -> Result<(), String> {
+    if pid <= 1 {
+        return Err("PID sistem tidak boleh diakhiri".to_string());
+    }
+    if pid == std::process::id() as i32 {
+        return Err("Tidak bisa mengakhiri Macstats sendiri".to_string());
+    }
+
+    let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let expected = mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `bsd` is writable for `expected` bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            bsd.as_mut_ptr().cast::<libc::c_void>(),
+            expected,
+        )
+    };
+    if ret != expected {
+        return Err(match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => "Hanya proses milik user sendiri yang dapat diakhiri".to_string(),
+            _ => "Proses sudah berhenti".to_string(),
+        });
+    }
+    let bsd = unsafe { bsd.assume_init() };
+    let uid = unsafe { libc::getuid() };
+    if bsd.pbi_uid != uid {
+        return Err("Hanya proses milik user sendiri yang dapat diakhiri".to_string());
+    }
+
+    let sig = match signal {
+        KillSignal::Terminate => libc::SIGTERM,
+        KillSignal::ForceKill => libc::SIGKILL,
+    };
+    // SAFETY: `pid` has been validated > 1, != self, and owned by the current UID.
+    if unsafe { libc::kill(pid, sig) } == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        Err(match err.raw_os_error() {
+            Some(libc::ESRCH) => "Proses sudah berhenti".to_string(),
+            Some(libc::EPERM) => "Tidak memiliki izin untuk mengakhiri proses ini".to_string(),
+            _ => format!("Gagal mengakhiri proses: {err}"),
+        })
+    }
+}
+
 /// Computes single-process CPU utilization percentage from cumulative CPU nanoseconds.
 ///
 /// May exceed `100.0` on multi-threaded processes; zero `dt` or regressions clamp to `0.0`.
@@ -245,6 +304,14 @@ impl ProcessCollector {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn kill_user_process_rejects_invalid_and_self_pids() {
+        assert!(kill_user_process(0, KillSignal::Terminate).is_err());
+        assert!(kill_user_process(-1, KillSignal::ForceKill).is_err());
+        assert!(kill_user_process(1, KillSignal::Terminate).is_err());
+        assert!(kill_user_process(std::process::id() as i32, KillSignal::Terminate).is_err());
+    }
 
     #[test]
     fn proc_cpu_percent_clamps_on_regression() {

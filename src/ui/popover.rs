@@ -1,17 +1,21 @@
 use crate::config::{Config, ModuleConfig};
-use crate::model::{BatteryState, MemoryPressure, ModuleId, ProcessEntry, SystemSnapshot};
+use crate::model::{
+    evaluate_ram_threshold, AlertLevel, BatteryState, MemoryPressure, ModuleId, ProcessEntry,
+    SystemSnapshot,
+};
 use crate::ui::render::{format_time_span_label, render_chart_image, ChartColor};
 use crate::ui::status_bar::{backing_scale_factor, is_dark_appearance};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBezierPath, NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControlSize, NSFont,
-    NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage,
-    NSImageScaling, NSImageView, NSLineBreakMode, NSPopover, NSPopoverBehavior, NSPopoverDelegate,
-    NSSegmentDistribution, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl,
-    NSTextAlignment, NSTextField, NSView, NSViewController, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSAutoresizingMaskOptions, NSBezierPath, NSButton, NSButtonType, NSCellImagePosition, NSColor,
+    NSControlSize, NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPopover,
+    NSPopoverBehavior, NSPopoverDelegate, NSSegmentDistribution, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSTextAlignment, NSTextField, NSView,
+    NSViewController, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize,
@@ -47,6 +51,7 @@ pub struct PopoverCallbacks {
     pub on_tab_change: Rc<dyn Fn(Option<ModuleId>)>,
     pub on_open_settings: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
+    pub on_kill_process: Rc<dyn Fn(ProcessEntry)>,
 }
 
 /// Resolves the popover tab to display, falling back to the first enabled module in `module_order`.
@@ -80,6 +85,7 @@ fn enabled_modules(config: &Config) -> Vec<ModuleId> {
 struct PopoverState {
     active_tab: Cell<Option<ModuleId>>,
     tab_modules: RefCell<Vec<ModuleId>>,
+    ram_procs: RefCell<Vec<ProcessEntry>>,
     header_built: Cell<bool>,
     segmented: RefCell<Option<Retained<NSSegmentedControl>>>,
     last_render_key: Cell<Option<u64>>,
@@ -334,6 +340,28 @@ define_class!(
         fn quit_app(&self, _sender: Option<&AnyObject>) {
             (self.ivars().state.callbacks.on_quit)();
         }
+
+        #[unsafe(method(killRamProcess:))]
+        fn kill_ram_process(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            let Some(btn) = sender.downcast_ref::<NSButton>() else {
+                return;
+            };
+            let tag = btn.tag();
+            if tag < 0 {
+                return;
+            }
+            let entry = self
+                .ivars()
+                .state
+                .ram_procs
+                .borrow()
+                .get(tag as usize)
+                .cloned();
+            if let Some(entry) = entry {
+                (self.ivars().state.callbacks.on_kill_process)(entry);
+            }
+        }
     }
 );
 
@@ -389,6 +417,12 @@ impl PopoverController {
         effect_view.setState(NSVisualEffectState::Active);
 
         let content_view = FlippedView::new(mtm, initial_frame);
+        content_view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin
+                | NSAutoresizingMaskOptions::ViewMaxXMargin
+                | NSAutoresizingMaskOptions::ViewMinYMargin
+                | NSAutoresizingMaskOptions::ViewMaxYMargin,
+        );
         let header_view = FlippedView::new(
             mtm,
             NSRect::new(NSPoint::new(0.0, OUTER_PAD), NSSize::new(POPOVER_WIDTH, HEADER_HEIGHT)),
@@ -409,6 +443,7 @@ impl PopoverController {
         let state = Rc::new(PopoverState {
             active_tab: Cell::new(None),
             tab_modules: RefCell::new(Vec::new()),
+            ram_procs: RefCell::new(Vec::new()),
             header_built: Cell::new(false),
             segmented: RefCell::new(None),
             last_render_key: Cell::new(None),
@@ -604,8 +639,8 @@ fn rebuild_popover_ui(
             seg.setControlSize(NSControlSize::Small);
             let seg_w = ((tabs.len() as f64) * 48.0).min(max_tabs_w);
             seg.setFrame(NSRect::new(
-                NSPoint::new(OUTER_PAD, 1.0),
-                NSSize::new(seg_w, HEADER_HEIGHT - 2.0),
+                NSPoint::new(OUTER_PAD, 2.0),
+                NSSize::new(seg_w, HEADER_HEIGHT - 4.0),
             ));
             header_view.addSubview(&seg);
             *state.segmented.borrow_mut() = Some(seg);
@@ -698,6 +733,7 @@ fn rebuild_popover_ui(
         y += banner_h + SECTION_GAP;
     }
 
+    state.ram_procs.borrow_mut().clear();
     match active_tab {
         Some(module) => {
             let default_cfg = ModuleConfig::default_for(module);
@@ -709,6 +745,8 @@ fn rebuild_popover_ui(
                 module,
                 snapshot,
                 module_cfg,
+                action_target,
+                state,
                 dark_mode,
                 scale,
             );
@@ -744,10 +782,15 @@ fn rebuild_popover_ui(
         NSSize::new(POPOVER_WIDTH, y),
     ));
     let total_height = body_y + y + OUTER_PAD;
-    let new_frame = NSRect::new(NSPoint::ZERO, NSSize::new(POPOVER_WIDTH, total_height));
-    effect_view.setFrame(new_frame);
-    content_view.setFrame(new_frame);
-    popover.setContentSize(new_frame.size);
+    let content_size = NSSize::new(POPOVER_WIDTH, total_height);
+    popover.setContentSize(content_size);
+    // Center `content_view` inside `effect_view` so macOS Liquid Glass chrome stays symmetrical.
+    let ev_bounds = effect_view.bounds();
+    let ev_w = ev_bounds.size.width.max(POPOVER_WIDTH);
+    let ev_h = ev_bounds.size.height.max(total_height);
+    let cx = ((ev_w - POPOVER_WIDTH) * 0.5).max(0.0).floor();
+    let cy = ((ev_h - total_height) * 0.5).max(0.0).floor();
+    content_view.setFrame(NSRect::new(NSPoint::new(cx, cy), content_size));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -758,6 +801,8 @@ fn add_module_cards(
     module: ModuleId,
     snapshot: &SystemSnapshot,
     cfg: &ModuleConfig,
+    action_target: &PopoverActionTarget,
+    state: &PopoverState,
     dark_mode: bool,
     scale: f64,
 ) -> f64 {
@@ -993,11 +1038,45 @@ fn add_module_cards(
     match module {
         ModuleId::Cpu => {
             y += SECTION_GAP;
-            y = add_processes_card(mtm, container, y, &snapshot.top_cpu_procs, false, accent);
+            y = add_processes_card(
+                mtm,
+                container,
+                y,
+                &snapshot.top_cpu_procs,
+                false,
+                AlertLevel::Normal,
+                dark_mode,
+                accent,
+                action_target,
+                state,
+            );
         }
         ModuleId::Ram => {
+            let ram_alert = snapshot
+                .ram
+                .map(|r| {
+                    evaluate_ram_threshold(
+                        r.used_pct(),
+                        r.pressure,
+                        cfg.ram_use_memory_pressure,
+                        cfg.warning_threshold,
+                        cfg.critical_threshold,
+                    )
+                })
+                .unwrap_or(AlertLevel::Normal);
             y += SECTION_GAP;
-            y = add_processes_card(mtm, container, y, &snapshot.top_ram_procs, true, accent);
+            y = add_processes_card(
+                mtm,
+                container,
+                y,
+                &snapshot.top_ram_procs,
+                true,
+                ram_alert,
+                dark_mode,
+                accent,
+                action_target,
+                state,
+            );
         }
         ModuleId::Gpu | ModuleId::Disk | ModuleId::Battery => {}
     }
@@ -1005,15 +1084,23 @@ fn add_module_cards(
     y
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_processes_card(
     mtm: MainThreadMarker,
     container: &FlippedView,
     y: f64,
     procs: &[ProcessEntry],
     is_ram: bool,
+    ram_alert: AlertLevel,
+    dark_mode: bool,
     accent: ChartColor,
+    action_target: &PopoverActionTarget,
+    state: &PopoverState,
 ) -> f64 {
     let shown = procs.len().min(5);
+    if is_ram {
+        *state.ram_procs.borrow_mut() = procs.iter().take(shown).cloned().collect();
+    }
     let body_rows = shown.max(1);
     let header_h = 18.0;
     let card_h = CARD_PAD_Y * 2.0 + header_h + 4.0 + (body_rows as f64) * PROC_ROW_HEIGHT;
@@ -1024,16 +1111,39 @@ fn add_processes_card(
         CARD_RADIUS,
     );
 
+    let (title_text, title_color) = if is_ram {
+        match ram_alert {
+            AlertLevel::Warning => (
+                "RAM Tinggi · klik ✕ untuk akhiri",
+                if dark_mode {
+                    srgb(1.0, 0.78, 0.34, 1.0)
+                } else {
+                    srgb(0.76, 0.42, 0.02, 1.0)
+                },
+            ),
+            AlertLevel::Critical => (
+                "RAM Tinggi · klik ✕ untuk akhiri",
+                if dark_mode {
+                    srgb(1.0, 0.42, 0.38, 1.0)
+                } else {
+                    srgb(0.82, 0.16, 0.14, 1.0)
+                },
+            ),
+            AlertLevel::Normal => ("Top Processes", NSColor::secondaryLabelColor()),
+        }
+    } else {
+        ("Top Processes", NSColor::secondaryLabelColor())
+    };
     let title = make_label(
         mtm,
-        "Top Processes",
+        title_text,
         system_font(11.0, unsafe { NSFontWeightSemibold }),
-        &NSColor::secondaryLabelColor(),
+        &title_color,
         NSTextAlignment::Left,
     );
     title.setFrame(NSRect::new(
         NSPoint::new(CARD_PAD_X, CARD_PAD_Y),
-        NSSize::new(160.0, header_h),
+        NSSize::new(CARD_INNER_WIDTH - 68.0, header_h),
     ));
     card.addSubview(&title);
 
@@ -1078,11 +1188,23 @@ fn add_processes_card(
             .fold(0.0_f64, f64::max)
             .max(1.0);
 
-        let bar_w = 56.0;
-        let val_w = 58.0;
-        let name_w = CARD_INNER_WIDTH - bar_w - val_w - 14.0;
-        let bar_x = CARD_PAD_X + name_w + 7.0;
-        let val_x = bar_x + bar_w + 7.0;
+        let self_pid = std::process::id() as i32;
+        let (name_w, bar_x, bar_w, val_x, val_w) = if is_ram {
+            (
+                152.0,
+                CARD_PAD_X + 158.0,
+                46.0,
+                CARD_PAD_X + 210.0,
+                60.0,
+            )
+        } else {
+            let bw = 56.0;
+            let vw = 58.0;
+            let nw = CARD_INNER_WIDTH - bw - vw - 14.0;
+            let bx = CARD_PAD_X + nw + 7.0;
+            let vx = bx + bw + 7.0;
+            (nw, bx, bw, vx, vw)
+        };
 
         for (i, proc_entry) in procs.iter().take(5).enumerate() {
             let row_y = list_y + (i as f64) * PROC_ROW_HEIGHT;
@@ -1132,6 +1254,24 @@ fn add_processes_card(
                 NSSize::new(val_w, 16.0),
             ));
             card.addSubview(&val_lbl);
+
+            if is_ram && proc_entry.pid > 1 && proc_entry.pid != self_pid {
+                let tooltip = format!("Akhiri {} (PID {})", proc_entry.name, proc_entry.pid);
+                let kill_btn = make_icon_button(
+                    mtm,
+                    "xmark.circle.fill",
+                    "✕",
+                    &tooltip,
+                    sel!(killRamProcess:),
+                    action_target,
+                );
+                kill_btn.setTag(i as isize);
+                kill_btn.setFrame(NSRect::new(
+                    NSPoint::new(CARD_PAD_X + CARD_INNER_WIDTH - 18.0, row_y + 1.0),
+                    NSSize::new(18.0, 18.0),
+                ));
+                card.addSubview(&kill_btn);
+            }
         }
     }
 
