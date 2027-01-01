@@ -428,7 +428,7 @@ type FnCreateSamples =
     unsafe extern "C" fn(CFTypeRef, CFMutableDictionaryRef, CFTypeRef) -> CFDictionaryRef;
 type FnCreateSamplesDelta =
     unsafe extern "C" fn(CFDictionaryRef, CFDictionaryRef, CFTypeRef) -> CFDictionaryRef;
-type FnIterate = unsafe extern "C" fn(CFDictionaryRef, *mut c_void) -> i32;
+type FnIterate = unsafe extern "C" fn(CFDictionaryRef, *mut c_void);
 type FnChannelGetStr = unsafe extern "C" fn(CFDictionaryRef) -> CFStringRef;
 type FnSimpleGetInt = unsafe extern "C" fn(CFDictionaryRef, i32) -> i64;
 type FnStateGetCount = unsafe extern "C" fn(CFDictionaryRef) -> i32;
@@ -485,16 +485,22 @@ impl IoReportFns {
 
 #[derive(Default)]
 struct DvfsTables {
-    e_core_mhz: Vec<u32>,
-    p_core_mhz: Vec<u32>,
-    gpu_mhz: Vec<u32>,
+    e_core_mhz: Vec<Option<u32>>,
+    p_core_mhz: Vec<Option<u32>>,
+    gpu_mhz: Vec<Option<u32>>,
 }
 
-fn parse_voltage_states_mhz(bytes: &[u8]) -> Vec<u32> {
+/// Parses 8-byte `(freq_hz: u32 LE, voltage_mv: u32 LE)` DVFS entries into MHz.
+///
+/// Leading `0 Hz` entries (e.g. `OFF` at index 0 of `voltage-states9`) are skipped so
+/// index 0 aligns with the first active P-state; interior `0 Hz` placeholders are kept
+/// as `None` to prevent shifting subsequent state indices.
+fn parse_voltage_states_mhz(bytes: &[u8]) -> Vec<Option<u32>> {
     bytes
         .chunks_exact(8)
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) / 1_000_000)
-        .filter(|&mhz| mhz > 0)
+        .skip_while(|&mhz| mhz == 0)
+        .map(|mhz| (mhz > 0).then_some(mhz))
         .collect()
 }
 
@@ -606,19 +612,48 @@ fn is_idle_state(name: &str) -> bool {
     matches!(name.trim().to_ascii_uppercase().as_str(), "IDLE" | "DOWN" | "OFF")
 }
 
-fn parse_freq_state_mhz(state_name: &str, active_index: usize, table: &[u32]) -> Option<f64> {
+fn parse_freq_state_mhz(
+    state_name: &str,
+    active_index: usize,
+    table: &[Option<u32>],
+) -> Option<f64> {
     if let Ok(mhz) = state_name.trim().parse::<f64>() {
         if mhz > 0.0 {
             return Some(mhz);
         }
     }
-    table.get(active_index).copied().map(|mhz| mhz as f64)
+    table.get(active_index).copied().flatten().map(|mhz| mhz as f64)
+}
+
+fn accumulate_state_residency(
+    states: impl IntoIterator<Item = (Option<String>, i64)>,
+    table: &[Option<u32>],
+    weighted_sum: &mut f64,
+    total_residency: &mut f64,
+) {
+    let mut active_idx = 0usize;
+    for (name, residency) in states {
+        if let Some(ref s) = name {
+            if is_idle_state(s) {
+                continue;
+            }
+            if residency > 0 {
+                if let Some(mhz) = parse_freq_state_mhz(s, active_idx, table) {
+                    let weight = residency as f64;
+                    *weighted_sum += mhz * weight;
+                    *total_residency += weight;
+                }
+            }
+        }
+        // Keep positional alignment with the DVFS table even when a non-idle state is unnamed.
+        active_idx += 1;
+    }
 }
 
 fn accumulate_residency_freq(
     fns: &IoReportFns,
     sample: CFDictionaryRef,
-    table: &[u32],
+    table: &[Option<u32>],
     weighted_sum: &mut f64,
     total_residency: &mut f64,
 ) {
@@ -631,24 +666,12 @@ fn accumulate_residency_freq(
     if count <= 0 {
         return;
     }
-    let mut active_idx = 0usize;
-    for idx in 0..count {
-        let Some(name) = cf_string_to_rust(unsafe { get_name(sample, idx) }) else {
-            continue;
-        };
-        if is_idle_state(&name) {
-            continue;
-        }
+    let states = (0..count).map(|idx| {
+        let name = cf_string_to_rust(unsafe { get_name(sample, idx) });
         let residency = unsafe { get_res(sample, idx) };
-        if residency > 0 {
-            if let Some(mhz) = parse_freq_state_mhz(&name, active_idx, table) {
-                let weight = residency as f64;
-                *weighted_sum += mhz * weight;
-                *total_residency += weight;
-            }
-        }
-        active_idx += 1;
-    }
+        (name, residency)
+    });
+    accumulate_state_residency(states, table, weighted_sum, total_residency);
 }
 
 fn process_ioreport_sample(accum: &mut IoReportAccum<'_>, sample: CFDictionaryRef) {
@@ -1129,6 +1152,50 @@ mod tests {
     #[test]
     fn ioreport_missing_dylib_returns_none_without_panic() {
         assert!(IoReportSession::open_from_path(c"/nonexistent/libIOReport.dylib").is_none());
+    }
+
+    #[test]
+    fn dvfs_alignment_preserves_interior_zeros_and_unnamed_states() {
+        let mut raw = Vec::new();
+        for freq_hz in [0u32, 338_000_000, 0, 796_000_000] {
+            raw.extend_from_slice(&freq_hz.to_le_bytes());
+            raw.extend_from_slice(&700u32.to_le_bytes());
+        }
+        let table = parse_voltage_states_mhz(&raw);
+        assert_eq!(table, vec![Some(338), None, Some(796)]);
+
+        // Interior 0 Hz placeholder (P2) must not shift P3 onto index 1.
+        let mut weighted = 0.0;
+        let mut total = 0.0;
+        accumulate_state_residency(
+            [
+                (Some("OFF".into()), 100),
+                (Some("P1".into()), 10),
+                (Some("P2".into()), 50),
+                (Some("P3".into()), 10),
+            ],
+            &table,
+            &mut weighted,
+            &mut total,
+        );
+        assert_eq!(finish_weighted_freq(weighted, total), Some(567));
+
+        // Unnamed non-idle entry must also advance the positional index without shifting P3.
+        let mut weighted_unnamed = 0.0;
+        let mut total_unnamed = 0.0;
+        accumulate_state_residency(
+            [
+                (Some("OFF".into()), 100),
+                (Some("P1".into()), 10),
+                (None, 25),
+                (Some("P3".into()), 10),
+                (Some("P4".into()), 20),
+            ],
+            &table,
+            &mut weighted_unnamed,
+            &mut total_unnamed,
+        );
+        assert_eq!(finish_weighted_freq(weighted_unnamed, total_unnamed), Some(567));
     }
 
     #[test]
