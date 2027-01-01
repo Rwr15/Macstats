@@ -1,7 +1,7 @@
 use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
 
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
 use objc2_foundation::{
     NSNumber, NSString, NSURLResourceKey, NSURLVolumeAvailableCapacityForImportantUsageKey,
@@ -57,15 +57,17 @@ fn read_statvfs_capacity() -> Result<(u64, u64), CollectorError> {
 }
 
 fn read_root_capacity() -> Result<(u64, u64), CollectorError> {
-    let root = NSString::from_str("/");
-    let url = NSURL::fileURLWithPath(&root);
-    // SAFETY: External Foundation resource key constants are valid immutable strings.
-    let (avail_opt, total_opt) = unsafe {
-        (
-            nsurl_resource_u64(&url, NSURLVolumeAvailableCapacityForImportantUsageKey),
-            nsurl_resource_u64(&url, NSURLVolumeTotalCapacityKey),
-        )
-    };
+    let (avail_opt, total_opt) = autoreleasepool(|_| {
+        let root = NSString::from_str("/");
+        let url = NSURL::fileURLWithPath(&root);
+        // SAFETY: External Foundation resource key constants are valid immutable strings.
+        unsafe {
+            (
+                nsurl_resource_u64(&url, NSURLVolumeAvailableCapacityForImportantUsageKey),
+                nsurl_resource_u64(&url, NSURLVolumeTotalCapacityKey),
+            )
+        }
+    });
 
     match (total_opt.filter(|&t| t > 0), avail_opt) {
         (Some(total), Some(avail)) => Ok((total, avail.min(total))),
