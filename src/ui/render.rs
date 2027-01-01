@@ -62,7 +62,7 @@ pub fn render_menu_bar_image(
 
         for segment in &layout.segments {
             if segment.module.is_none() {
-                draw_fallback_icon(segment.x, segment.width, MENU_BAR_HEIGHT, &fg);
+                draw_brand_icon(segment.x, segment.width, MENU_BAR_HEIGHT, &fg);
                 continue;
             }
             let accent = match segment.alert {
@@ -288,21 +288,38 @@ fn draw_sparkline(x: f64, samples: &[f32], accent: &NSColor, track: &NSColor) {
     path.stroke();
 }
 
-fn draw_fallback_icon(seg_x: f64, seg_width: f64, height: f64, fg: &NSColor) {
-    const BAR_W: f64 = 2.4;
-    const BAR_GAP: f64 = 2.2;
-    const HEIGHTS: [f64; 3] = [6.0, 12.0, 8.5];
+fn draw_brand_icon(seg_x: f64, seg_width: f64, height: f64, fg: &NSColor) {
+    const BAR_W: f64 = 2.2;
+    const BAR_GAP: f64 = 2.0;
+    const HEIGHTS: [f64; 3] = [5.5, 9.0, 12.5];
     let total_w = BAR_W * 3.0 + BAR_GAP * 2.0;
     let start_x = seg_x + (seg_width - total_w) * 0.5;
-    let base_y = (height - 12.0) * 0.5;
+    let base_y = (height - 12.5) * 0.5;
 
-    fg.setFill();
+    // Mirror the AppIcon.icns motif: 3 ascending rounded bars + subtle curved pulse line.
+    fg.colorWithAlphaComponent(0.62).setFill();
     for (idx, bar_h) in HEIGHTS.iter().enumerate() {
         let bx = start_x + idx as f64 * (BAR_W + BAR_GAP);
         let rect = NSRect::new(NSPoint::new(bx, base_y), CGSize::new(BAR_W, *bar_h));
         let radius = BAR_W * 0.5;
         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius).fill();
     }
+
+    let curve = NSBezierPath::bezierPath();
+    let x0 = start_x - 1.2;
+    let y0 = base_y + 2.8;
+    let x1 = start_x + total_w + 1.2;
+    let y1 = base_y + 8.8;
+    curve.moveToPoint(NSPoint::new(x0, y0));
+    curve.curveToPoint_controlPoint1_controlPoint2(
+        NSPoint::new(x1, y1),
+        NSPoint::new(start_x + total_w * 0.42, base_y + 1.8),
+        NSPoint::new(start_x + total_w * 0.56, base_y + 10.0),
+    );
+    curve.setLineWidth(1.35);
+    curve.setLineCapStyle(NSLineCapStyle::Round);
+    fg.setStroke();
+    curve.stroke();
 }
 
 fn draw_guide_lines(plot: NSRect, dark_mode: bool) {

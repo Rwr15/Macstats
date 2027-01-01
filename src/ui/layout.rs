@@ -13,6 +13,7 @@ pub(crate) const WIDGET_GAP: f64 = 4.0;
 pub(crate) const MINI_BAR_WIDTH: f64 = 18.0;
 pub(crate) const SPARKLINE_WIDTH: f64 = 24.0;
 const CHAR_ADVANCE: f64 = 5.9;
+const BRAND_ICON_WIDTH: f64 = 20.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const FALLBACK_LABEL: &str = "MS";
 
@@ -39,9 +40,21 @@ pub struct MenuBarLayout {
 
 /// Computes the ordered menu bar segments, positions, and dirty-check key.
 pub fn compute_menu_bar_layout(snapshot: &SystemSnapshot, config: &Config) -> MenuBarLayout {
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity(ModuleId::ALL.len() + 1);
     let mut seen = Vec::with_capacity(ModuleId::ALL.len());
-    let mut cursor_x = 0.0;
+
+    // Leading compact brand icon segment (also serves as fallback when 0 modules are enabled).
+    segments.push(MenuBarSegment {
+        module: None,
+        x: 0.0,
+        width: BRAND_ICON_WIDTH,
+        text: FALLBACK_LABEL.to_string(),
+        style: WidgetStyle::Label,
+        alert: AlertLevel::Normal,
+        mini_value: None,
+        sparkline: Vec::new(),
+    });
+    let mut cursor_x = BRAND_ICON_WIDTH;
 
     for &id in &config.module_order {
         if seen.contains(&id) {
@@ -70,21 +83,6 @@ pub fn compute_menu_bar_layout(snapshot: &SystemSnapshot, config: &Config) -> Me
         );
         cursor_x += segment.width;
         segments.push(segment);
-    }
-
-    if segments.is_empty() {
-        let width = segment_width_with_min(FALLBACK_LABEL, 0, WidgetStyle::Label);
-        segments.push(MenuBarSegment {
-            module: None,
-            x: 0.0,
-            width,
-            text: FALLBACK_LABEL.to_string(),
-            style: WidgetStyle::Label,
-            alert: AlertLevel::Normal,
-            mini_value: None,
-            sparkline: Vec::new(),
-        });
-        cursor_x = width;
     }
 
     let render_key = compute_render_key(&segments);
@@ -487,13 +485,19 @@ mod tests {
 
         let layout = compute_menu_bar_layout(&snapshot, &config);
         let modules: Vec<Option<ModuleId>> = layout.segments.iter().map(|s| s.module).collect();
-        assert_eq!(modules, vec![Some(ModuleId::Battery), Some(ModuleId::Cpu)]);
-        assert!(layout.segments[0].x >= 0.0);
+        assert_eq!(
+            modules,
+            vec![None, Some(ModuleId::Battery), Some(ModuleId::Cpu)]
+        );
+        assert_eq!(layout.segments[0].x, 0.0);
         assert!(layout.segments[1].x > layout.segments[0].x);
         assert!(
             (layout.segments[0].x + layout.segments[0].width - layout.segments[1].x).abs() < 1e-6
         );
-        assert!(layout.total_width >= layout.segments[1].x + layout.segments[1].width);
+        assert!(
+            (layout.segments[1].x + layout.segments[1].width - layout.segments[2].x).abs() < 1e-6
+        );
+        assert!(layout.total_width >= layout.segments[2].x + layout.segments[2].width);
     }
 
     #[test]
@@ -555,7 +559,7 @@ mod tests {
         }
 
         let base_layout = compute_menu_bar_layout(&snapshot, &config);
-        let base_text = &base_layout.segments[0].text;
+        let base_text = &base_layout.segments[1].text;
         assert_eq!(base_text, "CPU 42%");
         assert!(!base_text.contains("52°"));
         assert!(!base_text.contains("4.8W"));
@@ -566,7 +570,7 @@ mod tests {
             .unwrap()
             .show_extra_in_menu_bar = true;
         let extra_layout = compute_menu_bar_layout(&snapshot, &config);
-        let extra_text = &extra_layout.segments[0].text;
+        let extra_text = &extra_layout.segments[1].text;
         assert!(extra_text.contains("52°"), "expected 52° in {extra_text}");
         assert!(extra_text.contains("4.8W"), "expected 4.8W in {extra_text}");
         assert_ne!(base_layout.render_key, extra_layout.render_key);
@@ -575,12 +579,12 @@ mod tests {
         snapshot.cpu.as_mut().unwrap().total_pct = 95.0;
         config.general.color_mode = ColorMode::Threshold;
         let alert_layout = compute_menu_bar_layout(&snapshot, &config);
-        assert_eq!(alert_layout.segments[0].alert, AlertLevel::Critical);
+        assert_eq!(alert_layout.segments[1].alert, AlertLevel::Critical);
         assert_ne!(extra_layout.render_key, alert_layout.render_key);
 
         config.general.color_mode = ColorMode::Monochrome;
         let mono_layout = compute_menu_bar_layout(&snapshot, &config);
-        assert_eq!(mono_layout.segments[0].alert, AlertLevel::Normal);
+        assert_eq!(mono_layout.segments[1].alert, AlertLevel::Normal);
         assert_ne!(alert_layout.render_key, mono_layout.render_key);
 
         // Style widths and missing GPU usage_pct -> N/A.
@@ -590,9 +594,9 @@ mod tests {
             .unwrap()
             .widget_style = WidgetStyle::Combined;
         let combined_layout = compute_menu_bar_layout(&snapshot, &config);
-        assert_eq!(combined_layout.segments[0].mini_value, Some(95.0));
-        assert_eq!(combined_layout.segments[0].sparkline, vec![35.0, 42.0]);
-        assert!(combined_layout.segments[0].width > mono_layout.segments[0].width);
+        assert_eq!(combined_layout.segments[1].mini_value, Some(95.0));
+        assert_eq!(combined_layout.segments[1].sparkline, vec![35.0, 42.0]);
+        assert!(combined_layout.segments[1].width > mono_layout.segments[1].width);
 
         // Exercise RAM/Disk formats and GPU N/A.
         snapshot.gpu.as_mut().unwrap().usage_pct = None;
@@ -602,9 +606,9 @@ mod tests {
         config.modules.get_mut(&ModuleId::Disk).unwrap().enabled = true;
         config.modules.get_mut(&ModuleId::Disk).unwrap().disk_format = DiskMenuFormat::FreeGb;
         let multi = compute_menu_bar_layout(&snapshot, &config);
-        assert_eq!(multi.segments[1].text, "GPU N/A");
-        assert_eq!(multi.segments[2].text, "RAM 8.0G");
-        assert_eq!(multi.segments[3].text, "DSK 200G");
+        assert_eq!(multi.segments[2].text, "GPU N/A");
+        assert_eq!(multi.segments[3].text, "RAM 8.0G");
+        assert_eq!(multi.segments[4].text, "DSK 200G");
     }
 
     #[test]
@@ -626,7 +630,7 @@ mod tests {
             .show_extra_in_menu_bar = true;
 
         let layout = compute_menu_bar_layout(&snapshot, &config);
-        assert_eq!(layout.segments[0].text, "CPU 0% 0° 0.0W");
+        assert_eq!(layout.segments[1].text, "CPU 0% 0° 0.0W");
         assert!(!format_pct(-0.0).contains('-'));
         assert!(!format_pct(-0.3).contains('-'));
     }
@@ -659,9 +663,9 @@ mod tests {
         let low_layout = compute_menu_bar_layout(&low, &config);
         let high_layout = compute_menu_bar_layout(&high, &config);
 
-        assert_eq!(low_layout.segments[0].width, high_layout.segments[0].width);
-        assert!(high_layout.segments[1].width >= low_layout.segments[1].width);
-        assert_eq!(low_layout.segments[1].x, high_layout.segments[1].x);
+        assert_eq!(low_layout.segments[1].width, high_layout.segments[1].width);
+        assert!(high_layout.segments[2].width >= low_layout.segments[2].width);
+        assert_eq!(low_layout.segments[2].x, high_layout.segments[2].x);
         assert!(high_layout.total_width >= low_layout.total_width);
     }
 }
