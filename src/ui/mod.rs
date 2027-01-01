@@ -59,6 +59,9 @@ impl AppController {
             Ok(cfg) => (cfg, None),
             Err(err) => (Config::default(), Some(err.to_string())),
         };
+        if initial_error.is_none() {
+            sync_launch_agent(&config);
+        }
         let snapshot = SystemSnapshot {
             config_error: initial_error.clone(),
             ..SystemSnapshot::default()
@@ -126,14 +129,7 @@ impl AppController {
                     runtime.mark_config_saved();
                     runtime.update_config(next_cfg.clone());
                 }
-                if let (Ok(exe), Some(dir)) = (std::env::current_exe(), default_launch_agents_dir())
-                {
-                    if let Err(err) =
-                        sync_launch_agent_plist(next_cfg.general.launch_at_login, &exe, &dir)
-                    {
-                        eprintln!("macstats: failed to sync launch agent plist: {err}");
-                    }
-                }
+                sync_launch_agent(&next_cfg);
                 let snap = {
                     let mut data = handles.data.borrow_mut();
                     data.config = next_cfg.clone();
@@ -284,6 +280,7 @@ fn handle_runtime_event(handles: &AppHandles, event: RuntimeEvent) {
             }
         }
         RuntimeEvent::ConfigReloaded(new_cfg) => {
+            sync_launch_agent(&new_cfg);
             let snap = {
                 let mut data = handles.data.borrow_mut();
                 data.config = new_cfg.clone();
@@ -319,6 +316,14 @@ fn record_config_error(handles: &AppHandles, msg: String) {
     }
     if let Some(pop) = handles.popover.borrow_mut().as_mut() {
         pop.update(&snap, &cfg);
+    }
+}
+
+fn sync_launch_agent(config: &Config) {
+    if let (Ok(exe), Some(dir)) = (std::env::current_exe(), default_launch_agents_dir()) {
+        if let Err(err) = sync_launch_agent_plist(config.general.launch_at_login, &exe, &dir) {
+            eprintln!("macstats: failed to sync launch agent plist: {err}");
+        }
     }
 }
 

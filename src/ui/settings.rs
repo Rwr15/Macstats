@@ -435,7 +435,6 @@ define_class!(
             let next_cfg = cb();
             self.with_state(|state| {
                 state.config = next_cfg;
-                state.config_error = None;
                 state.validation_error = None;
                 sync_ui_from_state(state);
             });
@@ -1945,6 +1944,9 @@ fn make_numeric_field(
     field.setBezeled(true);
     field.setEditable(true);
     field.setDrawsBackground(true);
+    if let Some(cell) = field.cell() {
+        cell.setSendsActionOnEndEditing(true);
+    }
     if let Some(ph) = placeholder {
         field.setPlaceholderString(Some(&NSString::from_str(ph)));
     }
