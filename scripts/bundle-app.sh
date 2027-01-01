@@ -14,8 +14,9 @@ cargo build --release
 
 APP_DIR="$ROOT_DIR/target/release/Macstats.app"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/target/release/macstats" "$APP_DIR/Contents/MacOS/macstats"
 cp "$ROOT_DIR/resources/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp "$ROOT_DIR/resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 codesign --force --deep --sign - "$APP_DIR"
