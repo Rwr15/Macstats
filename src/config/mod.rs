@@ -129,7 +129,37 @@ impl ModuleConfig {
 pub struct Config {
     pub general: GeneralConfig,
     pub module_order: Vec<ModuleId>,
+    #[serde(deserialize_with = "deserialize_modules")]
     pub modules: BTreeMap<ModuleId, ModuleConfig>,
+}
+
+fn deserialize_modules<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<ModuleId, ModuleConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<ModuleId, toml::Table>::deserialize(deserializer)?;
+    let mut modules = BTreeMap::new();
+    for (id, overrides) in raw {
+        let mut merged = match toml::Value::try_from(ModuleConfig::default_for(id)) {
+            Ok(toml::Value::Table(table)) => table,
+            Ok(_) => {
+                return Err(serde::de::Error::custom(
+                    "default module config did not serialize to a table",
+                ))
+            }
+            Err(err) => return Err(serde::de::Error::custom(err)),
+        };
+        for (key, value) in overrides {
+            merged.insert(key, value);
+        }
+        let module = toml::Value::Table(merged)
+            .try_into::<ModuleConfig>()
+            .map_err(serde::de::Error::custom)?;
+        modules.insert(id, module);
+    }
+    Ok(modules)
 }
 
 impl Default for Config {
@@ -505,5 +535,38 @@ mod tests {
         assert_eq!(fs::read_to_string(&missing_path).unwrap(), broken);
 
         assert!(Config::default_path().ends_with(".config/macstats/config.toml"));
+    }
+
+    #[test]
+    fn partial_module_tables_keep_per_module_defaults() {
+        let partial_toml = r#"
+[modules.battery]
+enabled = false
+
+[modules.ram]
+ram_format = "gigabytes"
+
+[modules.disk]
+disk_format = "free_gb"
+"#;
+        let mut cfg: Config = toml::from_str(partial_toml).expect("parse partial TOML");
+        cfg.validate().expect("partial module tables should validate");
+
+        let battery = &cfg.modules[&ModuleId::Battery];
+        assert!(!battery.enabled);
+        assert_eq!(battery.warning_threshold, 20.0);
+        assert_eq!(battery.critical_threshold, 10.0);
+
+        let ram = &cfg.modules[&ModuleId::Ram];
+        assert_eq!(ram.ram_format, RamMenuFormat::Gigabytes);
+        assert_eq!(ram.warning_threshold, 75.0);
+        assert_eq!(ram.critical_threshold, 90.0);
+
+        let disk = &cfg.modules[&ModuleId::Disk];
+        assert_eq!(disk.disk_format, DiskMenuFormat::FreeGb);
+        assert_eq!(disk.warning_threshold, 80.0);
+        assert_eq!(disk.critical_threshold, 90.0);
+
+        assert_eq!(cfg.modules.len(), 5);
     }
 }
