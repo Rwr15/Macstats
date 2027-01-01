@@ -17,7 +17,7 @@ use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplication, NSWorkspace};
 use objc2_foundation::{NSObject, NSString, NSURL};
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 struct AppData {
@@ -55,12 +55,14 @@ impl AppController {
     /// Initializes config, runtime polling, menu bar item, popover, and lazy Settings controller.
     pub fn start(mtm: MainThreadMarker) -> Retained<Self> {
         let config_path = Config::default_path();
-        let (config, initial_error) = match Config::load_or_create(&config_path) {
+        let (config, mut initial_error) = match Config::load_or_create(&config_path) {
             Ok(cfg) => (cfg, None),
             Err(err) => (Config::default(), Some(err.to_string())),
         };
         if initial_error.is_none() {
-            sync_launch_agent(&config);
+            if let Err(err) = sync_launch_agent(&config) {
+                initial_error = Some(err);
+            }
         }
         let snapshot = SystemSnapshot {
             config_error: initial_error.clone(),
@@ -95,8 +97,8 @@ impl AppController {
         };
 
         let open_config: Rc<dyn Fn()> = {
-            let path = config_path.clone();
-            Rc::new(move || open_config_file(&path))
+            let handles = Rc::clone(&handles);
+            Rc::new(move || open_config_file(&handles))
         };
 
         let open_settings: Rc<dyn Fn()> = {
@@ -129,12 +131,12 @@ impl AppController {
                     runtime.mark_config_saved();
                     runtime.update_config(next_cfg.clone());
                 }
-                sync_launch_agent(&next_cfg);
+                let launch_err = sync_launch_agent(&next_cfg).err();
                 let snap = {
                     let mut data = handles.data.borrow_mut();
                     data.config = next_cfg.clone();
-                    data.config_error = None;
-                    data.snapshot.config_error = None;
+                    data.config_error = launch_err.clone();
+                    data.snapshot.config_error = launch_err.clone();
                     data.snapshot.clone()
                 };
                 if let Some(sb) = handles.status_bar.borrow_mut().as_mut() {
@@ -144,7 +146,7 @@ impl AppController {
                     pop.update(&snap, &next_cfg);
                 }
                 if let Some(settings) = handles.settings.borrow().as_ref() {
-                    settings.sync_config(&next_cfg, None);
+                    settings.sync_config(&next_cfg, launch_err.as_deref());
                 }
                 Ok(())
             })
@@ -261,12 +263,19 @@ impl AppController {
 }
 
 fn handle_runtime_event(handles: &AppHandles, event: RuntimeEvent) {
+    let Some(current_gen) = handles.runtime.borrow().as_ref().map(RuntimeHandle::config_gen) else {
+        return;
+    };
     match event {
-        RuntimeEvent::Snapshot(snap) => {
+        RuntimeEvent::Snapshot {
+            config_gen,
+            snapshot: snap,
+        } => {
+            let is_stale_config = config_gen < current_gen;
             let (snapshot, cfg) = {
                 let mut data = handles.data.borrow_mut();
                 let mut next = (*snap).clone();
-                if next.config_error.is_none() {
+                if is_stale_config || next.config_error.is_none() {
                     next.config_error = data.config_error.clone();
                 }
                 data.snapshot = next.clone();
@@ -279,17 +288,23 @@ fn handle_runtime_event(handles: &AppHandles, event: RuntimeEvent) {
                 pop.update(&snapshot, &cfg);
             }
         }
-        RuntimeEvent::ConfigReloaded(new_cfg) => {
-            sync_launch_agent(&new_cfg);
+        RuntimeEvent::ConfigReloaded {
+            config_gen,
+            config: new_cfg,
+        } => {
+            if config_gen < current_gen {
+                return;
+            }
+            let launch_err = sync_launch_agent(&new_cfg).err();
             let snap = {
                 let mut data = handles.data.borrow_mut();
                 data.config = new_cfg.clone();
-                data.config_error = None;
-                data.snapshot.config_error = None;
+                data.config_error = launch_err.clone();
+                data.snapshot.config_error = launch_err.clone();
                 data.snapshot.clone()
             };
             if let Some(settings) = handles.settings.borrow().as_ref() {
-                settings.sync_config(&new_cfg, None);
+                settings.sync_config(&new_cfg, launch_err.as_deref());
             }
             if let Some(sb) = handles.status_bar.borrow_mut().as_mut() {
                 sb.update(&snap, &new_cfg);
@@ -298,8 +313,14 @@ fn handle_runtime_event(handles: &AppHandles, event: RuntimeEvent) {
                 pop.update(&snap, &new_cfg);
             }
         }
-        RuntimeEvent::ConfigError(msg) => {
-            record_config_error(handles, msg);
+        RuntimeEvent::ConfigError {
+            config_gen,
+            message,
+        } => {
+            if config_gen < current_gen {
+                return;
+            }
+            record_config_error(handles, message);
         }
     }
 }
@@ -319,17 +340,24 @@ fn record_config_error(handles: &AppHandles, msg: String) {
     }
 }
 
-fn sync_launch_agent(config: &Config) {
+fn sync_launch_agent(config: &Config) -> Result<(), String> {
     if let (Ok(exe), Some(dir)) = (std::env::current_exe(), default_launch_agents_dir()) {
-        if let Err(err) = sync_launch_agent_plist(config.general.launch_at_login, &exe, &dir) {
-            eprintln!("macstats: failed to sync launch agent plist: {err}");
-        }
+        sync_launch_agent_plist(config.general.launch_at_login, &exe, &dir)
+            .map_err(|err| format!("failed to sync launch agent plist: {err}"))?;
     }
+    Ok(())
 }
 
-fn open_config_file(path: &Path) {
+fn open_config_file(handles: &AppHandles) {
+    let path = &handles.config_path;
     if !path.exists() {
-        let _ = Config::default().save_atomic(path);
+        if let Err(err) = Config::default().save_atomic(path) {
+            record_config_error(handles, err.to_string());
+            return;
+        }
+        if let Some(runtime) = handles.runtime.borrow().as_ref() {
+            runtime.mark_config_saved();
+        }
     }
     let ns_path = NSString::from_str(&path.to_string_lossy());
     let url = NSURL::fileURLWithPath(&ns_path);

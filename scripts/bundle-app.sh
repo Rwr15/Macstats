@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if ! command -v cargo >/dev/null 2>&1 && [ -x /Users/admin/.cargo/bin/cargo ]; then
-  export PATH="/Users/admin/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
 export MACOSX_DEPLOYMENT_TARGET=14.0

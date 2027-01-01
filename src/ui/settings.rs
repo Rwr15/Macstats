@@ -256,9 +256,9 @@ struct SettingsControls {
 
 struct WindowBundle {
     window: Retained<NSWindow>,
+    controls: SettingsControls,
     _delegate: Retained<SettingsWindowDelegate>,
     _target: Retained<SettingsActionTarget>,
-    controls: SettingsControls,
 }
 
 struct SettingsState {
@@ -291,8 +291,11 @@ define_class!(
             let Some(state_rc) = self.ivars().state.upgrade() else {
                 return;
             };
+            let Ok(mut state) = state_rc.try_borrow_mut() else {
+                return;
+            };
             // Keep the bundle alive until this delegate method finishes returning to AppKit.
-            let _dropped = handle_window_closed_state(&mut state_rc.borrow_mut());
+            let _dropped = handle_window_closed_state(&mut state);
         }
     }
 );
@@ -837,9 +840,9 @@ fn build_window_bundle(
 
     WindowBundle {
         window,
+        controls,
         _delegate: delegate,
         _target: target,
-        controls,
     }
 }
 

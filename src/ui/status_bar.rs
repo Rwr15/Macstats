@@ -111,6 +111,26 @@ define_class!(
         fn right_mouse_down(&self, event: &NSEvent) {
             NSMenu::popUpContextMenu_withEvent_forView(&self.ivars().menu, event, self);
         }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            let Ok(layout) = self.ivars().layout.try_borrow() else {
+                return;
+            };
+            if layout.segments.is_empty() {
+                return;
+            }
+            let dark_mode = is_dark_appearance(self);
+            let scale = backing_scale_factor(self);
+            let image = render_menu_bar_image(&layout, dark_mode, scale);
+            drop(layout);
+            let Ok(mut image_slot) = self.ivars().image.try_borrow_mut() else {
+                return;
+            };
+            *image_slot = Some(image);
+            self.setNeedsDisplay(true);
+        }
     }
 );
 
@@ -143,7 +163,7 @@ pub struct StatusBarController {
     view: Retained<StatusBarView>,
     _menu: Retained<NSMenu>,
     _menu_target: Retained<MenuTarget>,
-    last_render_state: Option<(u64, bool, u64)>,
+    last_render_state: Option<(u64, bool, u64, u64)>,
 }
 
 impl StatusBarController {
@@ -178,17 +198,17 @@ impl StatusBarController {
         let layout = compute_menu_bar_layout(snapshot, config);
         let dark_mode = is_dark_appearance(&self.view);
         let scale = backing_scale_factor(&self.view);
-        let state = (layout.render_key, dark_mode, scale.to_bits());
+        let height = unsafe { self.view.superview() } // SAFETY: status_item retains its button superview on the main thread.
+            .map(|s| s.bounds().size.height)
+            .filter(|&h| h > 0.0)
+            .unwrap_or(DEFAULT_BAR_HEIGHT);
+        let state = (layout.render_key, dark_mode, scale.to_bits(), height.to_bits());
         if self.last_render_state == Some(state) {
             return;
         }
         self.last_render_state = Some(state);
 
         let width = layout.total_width.max(1.0);
-        let height = unsafe { self.view.superview() } // SAFETY: status_item retains its button superview on the main thread.
-            .map(|s| s.bounds().size.height)
-            .filter(|&h| h > 0.0)
-            .unwrap_or(DEFAULT_BAR_HEIGHT);
 
         if (self.status_item.length() - width).abs() > 0.5 {
             self.status_item.setLength(width);

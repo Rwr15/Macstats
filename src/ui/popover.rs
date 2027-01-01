@@ -23,7 +23,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 
-const POPOVER_WIDTH: f64 = 332.0;
+const POPOVER_WIDTH: f64 = 368.0;
 const OUTER_PAD: f64 = 15.0;
 const INNER_WIDTH: f64 = POPOVER_WIDTH - OUTER_PAD * 2.0;
 const SECTION_GAP: f64 = 10.0;
@@ -688,6 +688,7 @@ fn rebuild_popover_ui(
         msg.setUsesSingleLineMode(true);
         msg.setMaximumNumberOfLines(1);
         msg.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        msg.setToolTip(Some(&NSString::from_str(err)));
         msg.setFrame(NSRect::new(
             NSPoint::new(10.0, 9.0),
             NSSize::new(INNER_WIDTH - 20.0, 16.0),
@@ -794,12 +795,12 @@ fn add_module_cards(
     );
     value_lbl.setFrame(NSRect::new(
         NSPoint::new(CARD_PAD_X, CARD_PAD_Y + 14.0),
-        NSSize::new(150.0, 32.0),
+        NSSize::new(118.0, 32.0),
     ));
     hero_card.addSubview(&value_lbl);
 
-    let right_x = CARD_PAD_X + 148.0;
-    let right_w = CARD_INNER_WIDTH - 148.0;
+    let right_x = CARD_PAD_X + 124.0;
+    let right_w = CARD_INNER_WIDTH - 124.0;
     if let Some(top_meta) = hero.right_top {
         let lbl = make_label(
             mtm,
@@ -845,6 +846,64 @@ fn add_module_cards(
     ));
     hero_card.addSubview(&chart_caption);
 
+    let span_w = 54.0;
+    let span_x = CARD_PAD_X + CARD_INNER_WIDTH - span_w;
+    if let Some(write_color) = hero.secondary_color {
+        let legend_font = system_font(9.5, unsafe { NSFontWeightMedium });
+        let w_lbl_w = 30.0;
+        let w_lbl_x = span_x - 8.0 - w_lbl_w;
+        let w_dot_x = w_lbl_x - 8.0;
+        let r_lbl_w = 27.0;
+        let r_lbl_x = w_dot_x - 8.0 - r_lbl_w;
+        let r_dot_x = r_lbl_x - 8.0;
+
+        let r_dot = BarView::new(
+            mtm,
+            NSRect::new(
+                NSPoint::new(r_dot_x, chart_header_y + 3.5),
+                NSSize::new(6.0, 6.0),
+            ),
+            1.0,
+            accent,
+        );
+        hero_card.addSubview(&r_dot);
+        let r_lbl = make_label(
+            mtm,
+            "Read",
+            legend_font.clone(),
+            &NSColor::secondaryLabelColor(),
+            NSTextAlignment::Left,
+        );
+        r_lbl.setFrame(NSRect::new(
+            NSPoint::new(r_lbl_x, chart_header_y),
+            NSSize::new(r_lbl_w, 13.0),
+        ));
+        hero_card.addSubview(&r_lbl);
+
+        let w_dot = BarView::new(
+            mtm,
+            NSRect::new(
+                NSPoint::new(w_dot_x, chart_header_y + 3.5),
+                NSSize::new(6.0, 6.0),
+            ),
+            1.0,
+            write_color,
+        );
+        hero_card.addSubview(&w_dot);
+        let w_lbl = make_label(
+            mtm,
+            "Write",
+            legend_font,
+            &NSColor::secondaryLabelColor(),
+            NSTextAlignment::Left,
+        );
+        w_lbl.setFrame(NSRect::new(
+            NSPoint::new(w_lbl_x, chart_header_y),
+            NSSize::new(w_lbl_w, 13.0),
+        ));
+        hero_card.addSubview(&w_lbl);
+    }
+
     let span_text = format_time_span_label(hero.span);
     let span_lbl = make_label(
         mtm,
@@ -854,8 +913,8 @@ fn add_module_cards(
         NSTextAlignment::Right,
     );
     span_lbl.setFrame(NSRect::new(
-        NSPoint::new(CARD_PAD_X + CARD_INNER_WIDTH - 90.0, chart_header_y),
-        NSSize::new(90.0, 13.0),
+        NSPoint::new(span_x, chart_header_y),
+        NSSize::new(span_w, 13.0),
     ));
     hero_card.addSubview(&span_lbl);
 
@@ -897,7 +956,7 @@ fn add_module_cards(
         let x = CARD_PAD_X + (col as f64) * (col_w + DETAIL_COL_GAP);
         let row_y = CARD_PAD_Y + (row as f64) * DETAIL_ROW_HEIGHT;
 
-        let key_w = 64.0;
+        let key_w = 70.0;
         let val_w = col_w - key_w;
         let key_lbl = make_label(
             mtm,

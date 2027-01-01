@@ -7,6 +7,7 @@ use crate::config::{Config, ConfigWatcher, ReloadOutcome};
 use crate::model::{ModuleId, SystemSnapshot};
 use dispatch2::DispatchQueue;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -104,14 +105,23 @@ impl SchedulerState {
 /// Events pushed from the background runtime thread to the macOS main queue.
 #[derive(Debug, Clone)]
 pub enum RuntimeEvent {
-    Snapshot(Arc<SystemSnapshot>),
-    ConfigReloaded(Config),
-    ConfigError(String),
+    Snapshot {
+        config_gen: u64,
+        snapshot: Arc<SystemSnapshot>,
+    },
+    ConfigReloaded {
+        config_gen: u64,
+        config: Config,
+    },
+    ConfigError {
+        config_gen: u64,
+        message: String,
+    },
 }
 
 enum Command {
     SetPopoverTab(Option<ModuleId>),
-    UpdateConfig(Config),
+    UpdateConfig(Config, u64),
     MarkConfigSaved,
     TriggerReload,
     Shutdown,
@@ -120,6 +130,7 @@ enum Command {
 /// Handle controlling the background polling and config-reload thread.
 pub struct RuntimeHandle {
     tx: mpsc::Sender<Command>,
+    config_gen: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -131,6 +142,7 @@ impl RuntimeHandle {
         on_event: impl Fn(RuntimeEvent) + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let config_gen = Arc::new(AtomicU64::new(0));
         let callback = Arc::new(Mutex::new(on_event));
 
         let join = thread::Builder::new()
@@ -140,8 +152,14 @@ impl RuntimeHandle {
 
         Self {
             tx,
+            config_gen,
             join: Some(join),
         }
+    }
+
+    /// Returns the monotonic local-save config generation counter.
+    pub fn config_gen(&self) -> u64 {
+        self.config_gen.load(Ordering::Acquire)
     }
 
     /// Updates the currently open popover tab (or `None` when closed).
@@ -151,7 +169,8 @@ impl RuntimeHandle {
 
     /// Replaces the in-memory config and reschedules all enabled modules immediately.
     pub fn update_config(&self, config: Config) {
-        let _ = self.tx.send(Command::UpdateConfig(config));
+        let next_gen = self.config_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(Command::UpdateConfig(config, next_gen));
     }
 
     /// Records the current config file metadata so self-saves do not trigger a reload.
@@ -198,6 +217,7 @@ where
 fn apply_command(
     cmd: Command,
     config: &mut Config,
+    config_gen: &mut u64,
     watcher: &mut ConfigWatcher,
     scheduler: &mut SchedulerState,
     active_tab: &mut Option<ModuleId>,
@@ -212,7 +232,8 @@ fn apply_command(
                 }
             }
         }
-        Command::UpdateConfig(new_config) => {
+        Command::UpdateConfig(new_config, new_gen) => {
+            *config_gen = (*config_gen).max(new_gen);
             *config = new_config;
             *last_config_error = None;
             scheduler.reset_all(Instant::now());
@@ -222,6 +243,36 @@ fn apply_command(
         Command::Shutdown => return false,
     }
     true
+}
+
+fn drain_commands(
+    rx: &mpsc::Receiver<Command>,
+    config: &mut Config,
+    config_gen: &mut u64,
+    watcher: &mut ConfigWatcher,
+    scheduler: &mut SchedulerState,
+    active_tab: &mut Option<ModuleId>,
+    last_config_error: &mut Option<String>,
+) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(next_cmd) => {
+                if !apply_command(
+                    next_cmd,
+                    config,
+                    config_gen,
+                    watcher,
+                    scheduler,
+                    active_tab,
+                    last_config_error,
+                ) {
+                    return false;
+                }
+            }
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
 }
 
 fn run_loop<F>(
@@ -237,6 +288,7 @@ fn run_loop<F>(
     let mut scheduler = SchedulerState::new(Instant::now());
     let mut active_tab: Option<ModuleId> = None;
     let mut last_config_error: Option<String> = None;
+    let mut config_gen: u64 = 0;
 
     loop {
         let now = Instant::now();
@@ -248,43 +300,46 @@ fn run_loop<F>(
             }
             let mut snapshot = bundle.snapshot();
             snapshot.config_error = last_config_error.clone();
-            dispatch_event(&callback, RuntimeEvent::Snapshot(Arc::new(snapshot)));
+            dispatch_event(
+                &callback,
+                RuntimeEvent::Snapshot {
+                    config_gen,
+                    snapshot: Arc::new(snapshot),
+                },
+            );
         }
 
         let sleep_dur = wait.saturating_sub(now.elapsed()).min(CONFIG_POLL_INTERVAL);
-        match rx.recv_timeout(sleep_dur) {
-            Ok(cmd) => {
-                if !apply_command(
-                    cmd,
-                    &mut config,
-                    &mut watcher,
-                    &mut scheduler,
-                    &mut active_tab,
-                    &mut last_config_error,
-                ) {
-                    break;
-                }
-                loop {
-                    match rx.try_recv() {
-                        Ok(next_cmd) => {
-                            if !apply_command(
-                                next_cmd,
-                                &mut config,
-                                &mut watcher,
-                                &mut scheduler,
-                                &mut active_tab,
-                                &mut last_config_error,
-                            ) {
-                                return;
-                            }
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => return,
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
+        let first_cmd = match rx.recv_timeout(sleep_dur) {
+            Ok(cmd) => Some(cmd),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if let Some(cmd) = first_cmd {
+            if !apply_command(
+                cmd,
+                &mut config,
+                &mut config_gen,
+                &mut watcher,
+                &mut scheduler,
+                &mut active_tab,
+                &mut last_config_error,
+            ) {
+                break;
+            }
+        }
+        // Drain queued commands on both wakeups and timeouts so MarkConfigSaved/UpdateConfig
+        // always take effect before polling the config file.
+        if !drain_commands(
+            &rx,
+            &mut config,
+            &mut config_gen,
+            &mut watcher,
+            &mut scheduler,
+            &mut active_tab,
+            &mut last_config_error,
+        ) {
+            break;
         }
 
         match watcher.poll_reload() {
@@ -293,11 +348,23 @@ fn run_loop<F>(
                 config = new_config.clone();
                 last_config_error = None;
                 scheduler.reset_all(Instant::now());
-                dispatch_event(&callback, RuntimeEvent::ConfigReloaded(new_config));
+                dispatch_event(
+                    &callback,
+                    RuntimeEvent::ConfigReloaded {
+                        config_gen,
+                        config: new_config,
+                    },
+                );
             }
             ReloadOutcome::Error(msg) => {
                 last_config_error = Some(msg.clone());
-                dispatch_event(&callback, RuntimeEvent::ConfigError(msg));
+                dispatch_event(
+                    &callback,
+                    RuntimeEvent::ConfigError {
+                        config_gen,
+                        message: msg,
+                    },
+                );
             }
         }
     }

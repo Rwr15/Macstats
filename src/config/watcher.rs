@@ -36,12 +36,12 @@ impl ConfigWatcher {
         if current_stamp == self.last_stamp {
             return ReloadOutcome::Unchanged;
         }
-        self.last_stamp = current_stamp;
 
         let contents = match fs::read_to_string(&self.path) {
             Ok(contents) => contents,
             Err(err) => return ReloadOutcome::Error(format!("failed to read config: {err}")),
         };
+        self.last_stamp = current_stamp;
 
         let mut config: Config = match toml::from_str(&contents) {
             Ok(config) => config,
@@ -140,5 +140,34 @@ mod tests {
         recovered.save_atomic(&path).expect("self save");
         watcher.mark_saved();
         assert_eq!(watcher.poll_reload(), ReloadOutcome::Unchanged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_retries_after_transient_read_error_with_same_stamp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("read_retry");
+        let path = dir.0.join("config.toml");
+
+        let mut watcher = ConfigWatcher::new(path.clone());
+
+        let mut cfg = Config::default();
+        cfg.general.refresh_interval_secs = 5;
+        cfg.save_atomic(&path).expect("write config");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("remove read perms");
+        let first = watcher.poll_reload();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("restore read perms");
+
+        match first {
+            ReloadOutcome::Error(msg) => assert!(msg.contains("failed to read config"), "{msg}"),
+            other => panic!("expected read Error, got {other:?}"),
+        }
+
+        match watcher.poll_reload() {
+            ReloadOutcome::Reloaded(reloaded) => assert_eq!(reloaded, cfg),
+            other => panic!("expected Reloaded on retry, got {other:?}"),
+        }
     }
 }

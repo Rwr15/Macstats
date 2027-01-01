@@ -73,7 +73,7 @@ pub fn compute_menu_bar_layout(snapshot: &SystemSnapshot, config: &Config) -> Me
     }
 
     if segments.is_empty() {
-        let width = segment_width(FALLBACK_LABEL, WidgetStyle::Label);
+        let width = segment_width_with_min(FALLBACK_LABEL, 0, WidgetStyle::Label);
         segments.push(MenuBarSegment {
             module: None,
             x: 0.0,
@@ -129,7 +129,7 @@ fn build_module_segment(
         WidgetStyle::Sparkline | WidgetStyle::Combined => collect_sparkline(id, snapshot),
         WidgetStyle::Label | WidgetStyle::MiniBar => Vec::new(),
     };
-    let width = segment_width(&text, cfg.widget_style);
+    let width = segment_width_with_min(&text, min_module_chars(id, cfg), cfg.widget_style);
 
     MenuBarSegment {
         module: Some(id),
@@ -218,7 +218,7 @@ fn format_module_text(id: ModuleId, snapshot: &SystemSnapshot, cfg: &ModuleConfi
 
 fn format_pct(value: f32) -> String {
     if value.is_finite() {
-        format!("{:.0}%", value.clamp(0.0, 100.0))
+        format!("{:.0}%", value.clamp(0.0, 100.0) + 0.0)
     } else {
         "N/A".to_string()
     }
@@ -226,18 +226,31 @@ fn format_pct(value: f32) -> String {
 
 fn sanitize_non_neg(value: f64) -> f64 {
     if value.is_finite() {
-        value.max(0.0)
+        value.max(0.0) + 0.0
     } else {
         0.0
     }
 }
 
+fn format_fixed_no_neg_zero(value: f32, decimals: usize) -> String {
+    let formatted = match decimals {
+        0 => format!("{:.0}", value + 0.0),
+        1 => format!("{:.1}", value + 0.0),
+        _ => unreachable!(),
+    };
+    if formatted == "-0" || formatted == "-0.0" {
+        formatted[1..].to_string()
+    } else {
+        formatted
+    }
+}
+
 fn append_extra(target: &mut String, temp_celsius: Option<f32>, power_watts: Option<f32>) {
     if let Some(temp) = temp_celsius.filter(|v| v.is_finite()) {
-        target.push_str(&format!(" {temp:.0}°"));
+        target.push_str(&format!(" {}°", format_fixed_no_neg_zero(temp, 0)));
     }
     if let Some(watts) = power_watts.filter(|v| v.is_finite()) {
-        target.push_str(&format!(" {watts:.1}W"));
+        target.push_str(&format!(" {}W", format_fixed_no_neg_zero(watts, 1)));
     }
 }
 
@@ -313,8 +326,33 @@ fn collect_sparkline(id: ModuleId, snapshot: &SystemSnapshot) -> Vec<f32> {
     buffer.iter().map(|(_, v)| v).collect()
 }
 
-fn segment_width(text: &str, style: WidgetStyle) -> f64 {
-    let text_width = text.chars().count() as f64 * CHAR_ADVANCE;
+fn min_module_chars(id: ModuleId, cfg: &ModuleConfig) -> usize {
+    let base = match id {
+        ModuleId::Cpu | ModuleId::Gpu => "CPU 100%".len(),
+        ModuleId::Ram => match cfg.ram_format {
+            RamMenuFormat::Percent => "RAM 100%".len(),
+            RamMenuFormat::Gigabytes => "RAM 99.9G".len(),
+        },
+        ModuleId::Disk => match cfg.disk_format {
+            DiskMenuFormat::PercentUsed => "DSK 100%".len(),
+            DiskMenuFormat::FreeGb => "DSK 99.9G".len(),
+            DiskMenuFormat::ReadWrite => "DSK 99.9/99.9M".len(),
+        },
+        ModuleId::Battery => "BAT 100%+".len(),
+    };
+    let extra = if cfg.show_extra_in_menu_bar
+        && matches!(id, ModuleId::Cpu | ModuleId::Gpu | ModuleId::Battery)
+    {
+        " 100° 99.9W".chars().count()
+    } else {
+        0
+    };
+    base + extra
+}
+
+fn segment_width_with_min(text: &str, min_chars: usize, style: WidgetStyle) -> f64 {
+    let chars = text.chars().count().max(min_chars);
+    let text_width = chars as f64 * CHAR_ADVANCE;
     let widget_width = match style {
         WidgetStyle::Label => 0.0,
         WidgetStyle::MiniBar => WIDGET_GAP + MINI_BAR_WIDTH,
@@ -329,6 +367,7 @@ fn compute_render_key(segments: &[MenuBarSegment]) -> u64 {
     segments.len().hash(&mut hasher);
     for seg in segments {
         seg.module.hash(&mut hasher);
+        seg.width.to_bits().hash(&mut hasher);
         seg.text.hash(&mut hasher);
         style_discriminant(seg.style).hash(&mut hasher);
         seg.alert.hash(&mut hasher);
@@ -566,5 +605,63 @@ mod tests {
         assert_eq!(multi.segments[1].text, "GPU N/A");
         assert_eq!(multi.segments[2].text, "RAM 8.0G");
         assert_eq!(multi.segments[3].text, "DSK 200G");
+    }
+
+    #[test]
+    fn layout_normalizes_negative_zero_readings() {
+        let mut snapshot = sample_snapshot();
+        let cpu = snapshot.cpu.as_mut().unwrap();
+        cpu.total_pct = -0.0;
+        cpu.temp_celsius = Some(-0.4);
+        cpu.power_watts = Some(-0.04);
+
+        let mut config = Config::default();
+        for id in ModuleId::ALL {
+            config.modules.get_mut(&id).unwrap().enabled = id == ModuleId::Cpu;
+        }
+        config
+            .modules
+            .get_mut(&ModuleId::Cpu)
+            .unwrap()
+            .show_extra_in_menu_bar = true;
+
+        let layout = compute_menu_bar_layout(&snapshot, &config);
+        assert_eq!(layout.segments[0].text, "CPU 0% 0° 0.0W");
+        assert!(!format_pct(-0.0).contains('-'));
+        assert!(!format_pct(-0.3).contains('-'));
+    }
+
+    #[test]
+    fn layout_keeps_fixed_min_width_across_digit_counts() {
+        let mut config = Config::default();
+        config.module_order = vec![
+            ModuleId::Cpu,
+            ModuleId::Battery,
+            ModuleId::Gpu,
+            ModuleId::Ram,
+            ModuleId::Disk,
+        ];
+        for id in ModuleId::ALL {
+            config.modules.get_mut(&id).unwrap().enabled =
+                matches!(id, ModuleId::Cpu | ModuleId::Battery);
+        }
+
+        let mut low = sample_snapshot();
+        low.cpu.as_mut().unwrap().total_pct = 9.0;
+        low.battery.as_mut().unwrap().percent = 9.0;
+        low.battery.as_mut().unwrap().state = BatteryState::Discharging;
+
+        let mut high = sample_snapshot();
+        high.cpu.as_mut().unwrap().total_pct = 100.0;
+        high.battery.as_mut().unwrap().percent = 100.0;
+        high.battery.as_mut().unwrap().state = BatteryState::Charging;
+
+        let low_layout = compute_menu_bar_layout(&low, &config);
+        let high_layout = compute_menu_bar_layout(&high, &config);
+
+        assert_eq!(low_layout.segments[0].width, high_layout.segments[0].width);
+        assert_eq!(low_layout.segments[1].x, high_layout.segments[1].x);
+        assert_eq!(low_layout.segments[1].width, high_layout.segments[1].width);
+        assert_eq!(low_layout.total_width, high_layout.total_width);
     }
 }

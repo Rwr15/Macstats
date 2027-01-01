@@ -741,6 +741,17 @@ fn process_ioreport_sample(accum: &mut IoReportAccum<'_>, sample: CFDictionaryRe
     }
 }
 
+const MIN_WATTS_ELAPSED_SECS: f64 = 0.05;
+
+fn compute_watts(joules: Option<f64>, elapsed_secs: f64, allow_zero: bool) -> Option<f32> {
+    if !elapsed_secs.is_finite() || elapsed_secs < MIN_WATTS_ELAPSED_SECS {
+        return None;
+    }
+    let w = joules? / elapsed_secs;
+    let valid = if allow_zero { w >= 0.0 } else { w > 0.0 };
+    (w.is_finite() && valid).then_some(w as f32)
+}
+
 fn finish_weighted_freq(weighted: f64, total: f64) -> Option<u32> {
     if total <= 0.0 || !weighted.is_finite() {
         return None;
@@ -892,15 +903,8 @@ impl IoReportSession {
         let cpu_j = accum
             .cpu_joules
             .or_else(|| accum.saw_cpu_cluster.then_some(accum.cpu_cluster_joules));
-        let cpu_watts = cpu_j
-            .map(|j| j / elapsed_secs)
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .map(|w| w as f32);
-        let gpu_watts = accum
-            .gpu_joules
-            .map(|j| j / elapsed_secs)
-            .filter(|w| w.is_finite() && *w >= 0.0)
-            .map(|w| w as f32);
+        let cpu_watts = compute_watts(cpu_j, elapsed_secs, false);
+        let gpu_watts = compute_watts(accum.gpu_joules, elapsed_secs, true);
 
         Some(IoReportReading {
             cpu_watts,
@@ -1148,6 +1152,18 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn compute_watts_gates_tiny_elapsed_intervals() {
+        assert_eq!(compute_watts(Some(1.0), 0.0, false), None);
+        assert_eq!(compute_watts(Some(1.0), 0.001, false), None);
+        assert_eq!(compute_watts(Some(1.0), 0.049, true), None);
+        assert_eq!(compute_watts(Some(1.0), f64::NAN, false), None);
+        assert_eq!(compute_watts(Some(0.0), 0.1, false), None);
+        assert_eq!(compute_watts(Some(0.0), 0.1, true), Some(0.0));
+        let cpu_w = compute_watts(Some(0.25), 0.05, false).expect("valid cpu watts");
+        assert!((cpu_w - 5.0).abs() < 1e-4);
+    }
 
     #[test]
     fn ioreport_missing_dylib_returns_none_without_panic() {
